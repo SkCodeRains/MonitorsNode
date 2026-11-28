@@ -58,7 +58,10 @@ class DeviceRepository {
               totalBytes: 0,
               lastUpdated: null
             },
-            appUsage: d.appUsage || []
+            appUsage: d.appUsage || [],
+            fcmToken: d.fcmToken || '',
+            hasFcmToken: Boolean(d.fcmToken),
+            fcmUpdatedAt: d.fcmUpdatedAt || null
           });
         }
 
@@ -90,15 +93,23 @@ class DeviceRepository {
   async getAllDevices() {
     await this.init();
 
+    const stripToken = (d) => {
+      const { fcmToken, ...rest } = d;
+      return {
+        ...rest,
+        hasFcmToken: Boolean(d.hasFcmToken || fcmToken)
+      };
+    };
+
     const devicesList = [];
     const other = this.deviceCache.get('OTHER');
     if (other) {
-      devicesList.push(other);
+      devicesList.push(stripToken(other));
     }
 
     for (const [key, val] of this.deviceCache.entries()) {
       if (key !== 'OTHER') {
-        devicesList.push(val);
+        devicesList.push(stripToken(val));
       }
     }
 
@@ -443,6 +454,78 @@ class DeviceRepository {
         ]
       ).exec().catch(err => console.warn('[DeviceRepository] Decrement DB error:', err.message));
     }
+  }
+
+  /**
+   * Registers or refreshes a device's Firebase Cloud Messaging (FCM) push token
+   */
+  async updateFcmToken(deviceId, fcmToken) {
+    await this.init();
+    const cleanId = String(deviceId || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    if (!cleanId || cleanId === 'other') return null;
+
+    const cleanToken = String(fcmToken || '').trim();
+    const now = new Date();
+
+    let device = this.deviceCache.get(cleanId);
+    if (!device) {
+      device = await this.registerOrTouch(cleanId, cleanId);
+    }
+    if (device) {
+      device.fcmToken = cleanToken;
+      device.hasFcmToken = Boolean(cleanToken);
+      device.fcmUpdatedAt = cleanToken ? now : null;
+      device.lastSeen = now;
+    }
+
+    try {
+      await connectDB();
+      if (isDbConnected()) {
+        await Device.updateOne(
+          { deviceId: cleanId },
+          {
+            $set: {
+              fcmToken: cleanToken,
+              fcmUpdatedAt: cleanToken ? now : null,
+              lastSeen: now
+            }
+          },
+          { upsert: true }
+        );
+      }
+    } catch (err) {
+      console.warn('[DeviceRepository] updateFcmToken DB error:', err.message);
+    }
+
+    return device;
+  }
+
+  /**
+   * Retrieves the stored FCM token for a given deviceId (reading fresh from DB if needed)
+   */
+  async getFcmToken(deviceId) {
+    await this.init();
+    const cleanId = String(deviceId || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+
+    try {
+      await connectDB();
+      if (isDbConnected() && cleanId && cleanId !== 'other' && cleanId !== 'all') {
+        const doc = await Device.findOne({ deviceId: cleanId }).select('fcmToken deviceId').lean();
+        if (doc && doc.fcmToken) {
+          const cached = this.deviceCache.get(cleanId);
+          if (cached) {
+            cached.fcmToken = doc.fcmToken;
+            cached.hasFcmToken = true;
+          }
+          return doc.fcmToken;
+        }
+      }
+    } catch (err) {
+      console.warn('[DeviceRepository] getFcmToken DB error:', err.message);
+    }
+
+    const entry = this.deviceCache.get(cleanId);
+    return entry?.fcmToken || '';
   }
 
   /**

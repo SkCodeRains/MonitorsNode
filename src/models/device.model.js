@@ -54,7 +54,15 @@ const deviceSchema = new mongoose.Schema(
       totalBytes: { type: Number, default: 0 },
       lastUpdated: { type: Date, default: null }
     },
-    appUsage: [appUsageSchema]
+    appUsage: [appUsageSchema],
+    fcmToken: {
+      type: String,
+      default: ''
+    },
+    fcmUpdatedAt: {
+      type: Date,
+      default: null
+    }
   },
   {
     timestamps: true,

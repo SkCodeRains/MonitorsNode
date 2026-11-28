@@ -171,8 +171,14 @@ class ItemService {
     const groupsMap = new Map();
 
     for (const item of items) {
+      if (isTransientDialerOrNonCall(item)) {
+        continue;
+      }
       const call = extractCallDetails(item);
-      const groupKey = call.phoneNumber !== 'Unknown' ? call.phoneNumber.replace(/[\s-]/g, '') : call.callerName;
+      const digitsOnly = call.phoneNumber !== 'Unknown' ? call.phoneNumber.replace(/\D/g, '') : '';
+      const groupKey = digitsOnly.length >= 10
+        ? digitsOnly.slice(-10)
+        : (call.phoneNumber !== 'Unknown' ? call.phoneNumber.replace(/[\s-]/g, '') : call.callerName);
 
       if (!groupsMap.has(groupKey)) {
         groupsMap.set(groupKey, {
@@ -267,6 +273,42 @@ class ItemService {
   }
 }
 
+function isTransientDialerOrNonCall(item) {
+  let payload = item.payload;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); } catch (e) { payload = {}; }
+  }
+  payload = payload || {};
+
+  const src = String(item.packageName || payload.packageName || item.source || '').toLowerCase();
+  const title = String(item.title || payload.title || '');
+  const text = String(item.text || payload.text || '');
+
+  // Filter out SMS notifications misclassified as CALL (e.g. missed-call alert SMS)
+  if (src.includes('mms') || src.includes('messaging') || /\[SMS\s+(?:Received|Sent)\]/i.test(title)) {
+    return true;
+  }
+
+  // Filter out normal WhatsApp chat messages misclassified as CALL or "Checking for new calls" alerts
+  if (src.includes('whatsapp')) {
+    if (/checking for new calls/i.test(text)) return true;
+    if (!/(voice|video|missed)\s*(?:\/\s*video\s*)?call/i.test(text)) {
+      return true;
+    }
+  }
+
+  // Filter out transient live dialer status notifications (no duration) since CallLogObserver
+  // logs the authoritative completed/missed/rejected call via com.android.server.telecom.
+  if (src.includes('dialer') || src.includes('incallui')) {
+    const hasExplicitDuration = /(?:Talked for|Duration:)\s*([^•\n]+)/i.test(text);
+    if (!hasExplicitDuration && /(Dialing|Ringing|Ongoing call|Active Call|Calling|Incoming call)$/i.test(text.trim())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function extractCallDetails(item) {
   let payload = item.payload;
   if (typeof payload === 'string') {
@@ -283,6 +325,9 @@ function extractCallDetails(item) {
     const numMatch = text.match(/Number:\s*([^\s•]+)/i) || combined.match(/(\+?\d[\d\s-]{6,15}\d)/);
     if (numMatch) phoneNumber = numMatch[1].trim();
   }
+  if (phoneNumber) {
+    phoneNumber = phoneNumber.replace(/^%2B/i, '+').replace(/[()]/g, '').trim();
+  }
   if (!phoneNumber) phoneNumber = 'Unknown';
 
   let callerName = '';
@@ -291,13 +336,17 @@ function extractCallDetails(item) {
     callerName = callerMatch[1].trim();
   } else if (title.includes('(')) {
     callerName = title.substring(0, title.indexOf('(')).trim();
+  } else if (title && !/^(WhatsApp|Phone|Incoming|Missed|Outgoing)/i.test(title)) {
+    callerName = title.trim();
   }
   if (!callerName || callerName === phoneNumber) {
     callerName = phoneNumber !== 'Unknown' ? phoneNumber : 'Unknown Caller';
   }
 
   let direction = 'UNKNOWN';
-  if (/incoming/i.test(combined)) direction = 'INCOMING';
+  if (/\[?Rejected Call/i.test(combined)) direction = 'REJECTED';
+  else if (/\[?Missed Call/i.test(combined)) direction = 'MISSED';
+  else if (/incoming/i.test(combined)) direction = 'INCOMING';
   else if (/outgoing/i.test(combined)) direction = 'OUTGOING';
   else if (/missed/i.test(combined)) direction = 'MISSED';
   else if (/rejected/i.test(combined)) direction = 'REJECTED';
